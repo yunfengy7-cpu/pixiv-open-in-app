@@ -2,8 +2,8 @@
 // @name         Pixiv 链接直接打开 Pixiv App
 // @name:en      Open Pixiv Links in Pixiv App
 // @namespace    https://github.com/yunfengy7-cpu/pixiv-open-in-app
-// @version      1.0.0
-// @description  在手机浏览器中点击或打开 Pixiv 链接（含登录失效跳转页）时，直接唤起 Pixiv 客户端打开对应作品/画师/小说，并提供一键唤起悬浮按钮作为兜底。
+// @version      1.1.0
+// @description  在手机浏览器中点击/打开 Pixiv 链接（含登录失效跳转页），或在地址栏直接输入 pid12345678 时，直接唤起 Pixiv 客户端打开对应作品/画师/小说，并提供一键唤起悬浮按钮作为兜底。
 // @author       yunfengy7-cpu
 // @license      MIT
 // @homepageURL  https://github.com/yunfengy7-cpu/pixiv-open-in-app
@@ -26,6 +26,8 @@
     MOBILE_ONLY: true,
     // 打开 Pixiv 网页时是否自动尝试唤起 App
     AUTO_OPEN_ON_PIXIV_PAGE: true,
+    // 在地址栏直接输入 pid12345678（触发默认搜索引擎）时，自动识别并唤起 Pixiv App
+    INTERCEPT_SEARCH_BAR_PID: true,
     // 在其他网页（如 X/Twitter、SauceNAO、Google、Reddit 等）点击 Pixiv 链接时直接唤起 App
     INTERCEPT_EXTERNAL_LINKS: true,
     // 在 Pixiv 网页底部显示“在 Pixiv App 中打开”悬浮按钮（浏览器拦截自动跳转时可一键唤起）
@@ -318,6 +320,119 @@
   }
 
   /**
+   * 从主流搜索引擎结果页 URL 中提取搜索词（用于识别地址栏直接输入 pid12345678）
+   */
+  const SEARCH_ENGINES = [
+    { host: /(^|\.)google\.[a-z.]+$/i, path: /^\/search\b/i, params: ['q'] },
+    { host: /(^|\.)bing\.com$/i, path: /^\/search\b/i, params: ['q'] },
+    { host: /(^|\.)baidu\.com$/i, path: /\/s$/i, params: ['wd', 'word'] },
+    { host: /(^|\.)duckduckgo\.com$/i, path: /^\/(?:html\/)?$/i, params: ['q'] },
+    { host: /^search\.brave\.com$/i, path: /^\/search\b/i, params: ['q'] },
+    { host: /(^|\.)startpage\.com$/i, path: /\/search\b/i, params: ['q', 'query'] },
+    { host: /^search\.yahoo\.[a-z.]+$/i, path: /^\/search\b/i, params: ['p'] },
+    { host: /(^|\.)(yandex\.[a-z.]+|ya\.ru)$/i, path: /^\/search\b/i, params: ['text'] },
+    { host: /(^|\.)ecosia\.org$/i, path: /^\/search\b/i, params: ['q'] },
+    { host: /^kagi\.com$/i, path: /^\/search\b/i, params: ['q'] },
+    { host: /(^|\.)sogou\.com$/i, path: /^\/(web|sogou)\b/i, params: ['keyword', 'query'] },
+    { host: /(^|\.)so\.com$/i, path: /^\/s\b/i, params: ['q'] },
+    { host: /(^|\.)sm\.cn$/i, path: /^\/s\b/i, params: ['q'] },
+  ];
+
+  function isSupportedSearchHost(hostname) {
+    const host = (hostname || '').toLowerCase();
+    return SEARCH_ENGINES.some((engine) => engine.host.test(host));
+  }
+
+  function extractSearchQuery(url) {
+    const host = (url.hostname || '').toLowerCase();
+    const pathname = url.pathname || '/';
+    for (const engine of SEARCH_ENGINES) {
+      if (engine.host.test(host) && engine.path.test(pathname)) {
+        for (const param of engine.params) {
+          const val = url.searchParams.get(param);
+          if (val && val.trim()) {
+            return val.trim();
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 解析地址栏快捷指令：
+   * - pid12345678 / pid 12345678 / pid:12345678 / pixiv12345678 -> 作品
+   * - puid123456 / pixiv user 123456 -> 画师
+   * - pnid12345678 / pixiv novel 12345678 -> 小说
+   */
+  function parsePidCommand(query) {
+    const text = (query || '').trim();
+    if (!text) return null;
+
+    let match = text.match(/^(?:pid|pixiv)\s*[:：=#-]?\s*(\d{5,11})$/i);
+    if (match) {
+      const id = match[1];
+      const canonical = `https://www.pixiv.net/artworks/${id}`;
+      return {
+        type: 'illust',
+        id,
+        label: `作品 #${id}`,
+        schemeUrl: `pixiv://illusts/${id}`,
+        appUrl: buildAppUrl(`pixiv://illusts/${id}`, canonical),
+        webUrl: canonical,
+        fromSearchBar: true,
+      };
+    }
+
+    match = text.match(/^(?:puid|pixiv\s*(?:u|uid|user))\s*[:：=#-]?\s*(\d{1,11})$/i);
+    if (match) {
+      const id = match[1];
+      const canonical = `https://www.pixiv.net/users/${id}`;
+      return {
+        type: 'user',
+        id,
+        label: `画师 #${id}`,
+        schemeUrl: `pixiv://users/${id}`,
+        appUrl: buildAppUrl(`pixiv://users/${id}`, canonical),
+        webUrl: canonical,
+        fromSearchBar: true,
+      };
+    }
+
+    match = text.match(/^(?:pnid|pixiv\s*(?:n|nid|novel))\s*[:：=#-]?\s*(\d{1,11})$/i);
+    if (match) {
+      const id = match[1];
+      const canonical = `https://www.pixiv.net/novel/show.php?id=${id}`;
+      return {
+        type: 'novel',
+        id,
+        label: `小说 #${id}`,
+        schemeUrl: `pixiv://novels/${id}`,
+        appUrl: buildAppUrl(`pixiv://novels/${id}`, canonical),
+        webUrl: canonical,
+        fromSearchBar: true,
+      };
+    }
+
+    return null;
+  }
+
+  function parseSearchBarPidUrl(rawUrl) {
+    if (!CONFIG.INTERCEPT_SEARCH_BAR_PID || !rawUrl) return null;
+    let url;
+    try {
+      url = new URL(rawUrl, location.href);
+    } catch {
+      return null;
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return null;
+    }
+    const query = extractSearchQuery(url);
+    return query ? parsePidCommand(query) : null;
+  }
+
+  /**
    * 尝试唤起 Pixiv App
    */
   function openPixivApp(target) {
@@ -362,8 +477,12 @@
    * 防止从 App 切回浏览器时反复死循环跳转
    */
   function shouldAutoJump(target) {
-    if (!CONFIG.AUTO_OPEN_ON_PIXIV_PAGE) return false;
-    if (isStayingOnWeb()) return false;
+    if (target.fromSearchBar) {
+      if (!CONFIG.INTERCEPT_SEARCH_BAR_PID) return false;
+    } else {
+      if (!CONFIG.AUTO_OPEN_ON_PIXIV_PAGE) return false;
+      if (isStayingOnWeb()) return false;
+    }
     try {
       const raw = sessionStorage.getItem(STORAGE_LAST_JUMP_KEY);
       if (raw) {
@@ -428,7 +547,9 @@
       const sub = document.createElement('div');
       sub.textContent =
         options.subText ||
-        (target.fromLoginRedirect
+        (target.fromSearchBar
+          ? `已识别地址栏指令 → ${target.label}`
+          : target.fromLoginRedirect
           ? `检测到登录跳转，已提取 ${target.label}`
           : target.label);
       sub.style.cssText = 'font-size:12px;color:rgba(255,255,255,0.72);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
@@ -498,12 +619,16 @@
   }
 
   /**
-   * 场景 1：当前页面本身就是 Pixiv（含从微信/QQ/Telegram等外部 App 打开、或被跳到登录页）
+   * 场景 1：当前页面本身是 Pixiv（含登录跳转页），或由地址栏输入 pidxxxxx 触发的搜索引擎页
    */
-  function handleCurrentPixivPage() {
-    if (!isPixivHost(location.hostname)) return;
+  function handleCurrentPage() {
+    let target = null;
+    if (isPixivHost(location.hostname)) {
+      target = parsePixivUrl(location.href);
+    } else if (CONFIG.INTERCEPT_SEARCH_BAR_PID && isSupportedSearchHost(location.hostname)) {
+      target = parseSearchBarPidUrl(location.href);
+    }
 
-    const target = parsePixivUrl(location.href);
     if (!target) {
       removeFloatingBar();
       return;
@@ -514,7 +639,16 @@
     }
 
     // 无论自动跳转是否被浏览器策略拦截，都渲染底部一键唤起悬浮条作为兜底
-    mountFloatingBar(target);
+    if (target.fromSearchBar) {
+      const stayUrl = new URL(target.webUrl);
+      stayUrl.searchParams.set('stay_web', '1');
+      mountFloatingBar(target, {
+        forceShow: true,
+        webFallbackUrl: stayUrl.toString(),
+      });
+    } else {
+      mountFloatingBar(target);
+    }
   }
 
   function findClosestAnchor(event) {
@@ -592,16 +726,16 @@
   }
 
   /**
-   * 监听 Pixiv SPA 单页路由切换
+   * 监听 Pixiv / 搜索引擎 SPA 单页路由切换
    */
   function watchSpaNavigation() {
-    if (!isPixivHost(location.hostname)) return;
+    if (!isPixivHost(location.hostname) && !isSupportedSearchHost(location.hostname)) return;
 
     let lastHref = location.href;
     const onUrlChange = () => {
       if (location.href === lastHref) return;
       lastHref = location.href;
-      handleCurrentPixivPage();
+      handleCurrentPage();
     };
 
     const wrapHistory = (method) => {
@@ -620,7 +754,7 @@
   }
 
   // 启动
-  handleCurrentPixivPage();
+  handleCurrentPage();
   setupLinkClickInterceptor();
   watchSpaNavigation();
 })();
